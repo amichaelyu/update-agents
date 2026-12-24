@@ -1,0 +1,10 @@
+[Unit]
+Description=Run farm-keeper-watchdog every 15 seconds
+
+[Timer]
+OnStartupSec=30s
+OnUnitActiveSec=15s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

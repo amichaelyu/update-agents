@@ -1,0 +1,177 @@
+#!/bin/bash
+# rex-update: install the newest Rex from Superlogical's apt repo into
+# ~/.local/bin (rex and every helper the package ships in usr/bin, such as
+# rex-net-tailscale; no root needed) and restart rex.service on it.
+# rex-update.timer runs it weekly. The repo index is checked against its GPG
+# signature and the .deb against the index's SHA256. Before restarting, it waits
+# (up to WAIT_MAX s) until no Rex terminal has a program in the foreground, and
+# it rolls back to the previous programs if the new server doesn't come up, or
+# comes up without its Tailscale node when rex.service runs with --tailscale.
+# Where farm-keeper runs, only its lease holder acts (the binaries are in the
+# shared home).
+#
+#   rex-update           update if the channel has a newer release
+#   rex-update --check   only say what it would install
+#   rex-update --force   restart even if a terminal is busy
+set -euo pipefail
+
+CHANNEL=${REX_UPDATE_CHANNEL:-snapshot}   # stable, preview or snapshot
+REPO=https://dl.superlogical.com/public/pkgs/rex/apt
+KEYRING=$HOME/.local/share/rex-update/rex-archive-keyring.gpg
+BIN=$HOME/.local/bin
+REX=$BIN/rex
+STATE=$HOME/.local/state/rex-update
+LEASE=$HOME/.local/state/farm-keeper/lease
+WAIT_MAX=${REX_UPDATE_WAIT_MAX:-21600}   # 6 h
+POLL=600
+mode=${1:-}
+me=$(hostname -s)
+
+mkdir -p "$STATE"
+log() { echo "$(date '+%F %T') $me: $*" | tee -a "$STATE/log"; }
+
+holder_ok() {
+  [[ -f $LEASE ]] || return 0
+  local holder
+  read -r holder _ < "$LEASE" || holder="?"
+  [[ $holder == "$me" ]]
+}
+holder_ok || { echo "not the farm-keeper lease holder; nothing to do here"; exit 0; }
+systemctl --user is-active --quiet rex.service || { log "rex.service isn't running; skipped"; exit 0; }
+
+exec 9>"${XDG_RUNTIME_DIR:-/tmp}/rex-update.lock"
+flock -n 9 || { echo "another rex-update is running"; exit 0; }
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+get() { curl -fsSL --retry 3 --max-time 300 -o "$1" "$2"; }
+
+# Signed index -> Packages (by hash, so a repo update mid-run can't mismatch).
+arch=$(dpkg --print-architecture)
+get "$tmp/InRelease" "$REPO/dists/$CHANNEL/InRelease"
+if ! gpgv --keyring "$KEYRING" --output "$tmp/Release" "$tmp/InRelease" 2>"$tmp/gpgv.err"; then
+  log "bad signature on the $CHANNEL index: $(tail -1 "$tmp/gpgv.err")"; exit 1
+fi
+want=$(awk -v p="main/binary-$arch/Packages" '/^SHA256:/{s=1;next} /^[^ ]/{s=0} s && $3==p {print $1}' "$tmp/Release")
+[[ -n $want ]] || { log "no $arch Packages in the $CHANNEL index"; exit 1; }
+get "$tmp/Packages" "$REPO/dists/$CHANNEL/main/binary-$arch/by-hash/SHA256/$want"
+echo "$want  $tmp/Packages" | sha256sum -c --quiet
+
+best=
+while read -r v f s; do
+  if [[ -z $best ]] || dpkg --compare-versions "$v" gt "$best"; then best=$v file=$f sha=$s; fi
+done < <(awk '/^Package:/{p=$2} /^Version:/{v=$2} /^Filename:/{f=$2} /^SHA256:/{s=$2}
+              /^$/{if(p=="rex"&&v)print v,f,s; p=v=f=s=""} END{if(p=="rex"&&v)print v,f,s}' "$tmp/Packages")
+[[ -n $best ]] || { log "no rex package in the $CHANNEL index"; exit 1; }
+
+# Versions only compare within a channel (1.0.2~alpha.N sorts below
+# 1.0.2~preview.N), so after a channel change take the channel's newest.
+# installed and failed hold "<channel> <version>".
+cur_ch='' cur=''
+{ read -r cur_ch cur < "$STATE/installed"; } 2>/dev/null || true
+if [[ $cur_ch == "$CHANNEL" && -n $cur ]] && dpkg --compare-versions "$best" le "$cur"; then
+  log "up to date ($cur, $CHANNEL)"; exit 0
+fi
+if [[ $(cat "$STATE/failed" 2>/dev/null || true) == "$CHANNEL $best" ]]; then
+  log "$best failed to start before; waiting for a newer release"; exit 0
+fi
+if [[ $mode == --check ]]; then echo "would install $best from $CHANNEL (installed: ${cur:-unknown} from ${cur_ch:-unknown})"; exit 0; fi
+
+get "$tmp/rex.deb" "$REPO/$file"
+echo "$sha  $tmp/rex.deb" | sha256sum -c --quiet
+dpkg-deb -x "$tmp/rex.deb" "$tmp/x"
+new=$tmp/x/usr/bin
+mapfile -t progs < <(ls -A "$new")
+newver=$("$new/rex" version | awk 'NR==1{print $2}')
+[[ -n $newver ]] || { log "the $best binary doesn't run"; exit 1; }
+
+# Prints the busy terminals; succeeds only if every terminal is idle (its
+# foreground process is its own shell, or it has exited).
+idle() {
+  python3 - "$REX" <<'PY'
+import json, subprocess, sys
+rex = [sys.argv[1], "--autostart=false"]
+def j(*a): return json.loads(subprocess.run(rex + list(a), check=True, capture_output=True, text=True).stdout)
+shells = {"bash", "zsh", "sh", "dash", "fish"}
+busy = []
+for s in j("ls", "--json")["sessions"]:
+    for b in j("block", "ls", "-s", s["session_id"], "--json")["blocks"]:
+        if b.get("creator_name") != "com.superlogical.terminal":
+            continue
+        p = j("do", "-b", b["block_id"], "com.superlogical.terminal.process")
+        child, fg = p.get("child"), p.get("foreground")
+        if child and fg and (fg["pid"] != child["pid"] or fg["name"] not in shells):
+            busy.append(f'{s.get("label") or s["session_id"]}: {fg["name"]}')
+print(", ".join(busy))
+sys.exit(1 if busy else 0)
+PY
+}
+waited=0
+while [[ $mode != --force ]] && ! why=$(idle 2>&1); do
+  if (( waited >= WAIT_MAX )); then
+    log "$newver is ready, but terminals stayed busy for $((WAIT_MAX / 3600)) h ($why); trying next week"; exit 0
+  fi
+  (( waited == 0 )) && log "$newver is ready; waiting for busy terminals: $why"
+  sleep "$POLL"; waited=$((waited + POLL))
+done
+holder_ok || { log "the lease moved to another node while waiting; skipped"; exit 0; }
+
+# Up means the server answers with the new version and, if rex.service runs it
+# with --tailscale, its Tailscale node is running (a missing helper leaves the
+# server up with Tailscale disabled, which a version check alone misses).
+want_ts=
+[[ $(systemctl --user show -p ExecStart --value rex.service) == *--tailscale* ]] && want_ts=1
+status=
+up() {
+  local v s
+  for _ in $(seq 45); do
+    status=$("$REX" --autostart=false --timeout 5s server status --json 2>/dev/null |
+        python3 -c 'import json,sys
+d = json.load(sys.stdin); t = d.get("tailscale") or {}
+print(d["rex_version"], t.get("state") or "-", t.get("error") or "")' 2>/dev/null) || status=
+    read -r v s _ <<< "$status"
+    [[ $v == "$1" && ( -z $want_ts || $s == running ) ]] && return 0
+    sleep 2
+  done
+  return 1
+}
+# Back up each program the package ships (including symlinks such as rex-open)
+# to <name>.prev, then swap in the new ones; roll_back undoes it, removing
+# programs the previous install didn't have.
+swap_in() {
+  local p
+  for p in "${progs[@]}"; do
+    rm -f "$BIN/$p.prev"
+    if [[ -e $BIN/$p || -L $BIN/$p ]]; then cp -Pp "$BIN/$p" "$BIN/$p.prev"; fi
+  done
+  for p in "${progs[@]}"; do
+    rm -f "$BIN/$p.new"
+    if [[ -L $new/$p ]]; then ln -s "$(readlink "$new/$p")" "$BIN/$p.new"
+    else install -m 755 "$new/$p" "$BIN/$p.new"; fi
+    mv -Tf "$BIN/$p.new" "$BIN/$p"
+  done
+}
+roll_back() {
+  local p
+  for p in "${progs[@]}"; do
+    if [[ -e $BIN/$p.prev || -L $BIN/$p.prev ]]; then
+      rm -f "$BIN/$p.new"; cp -Pp "$BIN/$p.prev" "$BIN/$p.new" && mv -Tf "$BIN/$p.new" "$BIN/$p"
+    else
+      rm -f "$BIN/$p"
+    fi
+  done
+}
+old=$("$REX" version | awk 'NR==1{print $2}')
+swap_in
+systemctl --user restart rex.service
+if up "$newver"; then
+  systemctl --user try-restart rex-autoclose.service || true
+  echo "$CHANNEL $best" > "$STATE/installed"
+  log "updated $old -> $newver ($CHANNEL; ${progs[*]})"
+else
+  roll_back
+  systemctl --user restart rex.service
+  systemctl --user try-restart rex-autoclose.service || true
+  echo "$CHANNEL $best" > "$STATE/failed"
+  log "$newver didn't come up healthy (status: ${status:-no answer}); rolled back to $old"
+  exit 1
+fi

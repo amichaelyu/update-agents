@@ -1,0 +1,8 @@
+[Unit]
+Description=Update the static Tailscale build in ~/.local/bin and restart tailscaled
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/ts-update
+TimeoutStartSec=30min
+Nice=10

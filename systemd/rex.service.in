@@ -1,0 +1,13 @@
+[Unit]
+Description=Rex server (embedded Tailscale node @REX_TAILNET_NAME@)
+After=network-online.target
+
+[Service]
+# Keep a GODEBUG from the user manager's environment out of the server.
+Environment=GODEBUG=
+ExecStart=%h/.local/bin/rex server run --tailscale --tailscale-hostname @REX_TAILNET_NAME@ --tailscale-allow-tailnet-members
+Restart=always
+RestartSec=5
+
+# No [Install] section. With farm-keeper, it decides which node runs this; on a
+# single machine, install.sh adds it to default.target.

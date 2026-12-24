@@ -1,0 +1,392 @@
+#!/bin/bash
+# farm-keeper: run a userspace Tailscale node (tailscaled.service) and a Rex
+# server (rex.service) on exactly one of several machines that share an NFS
+# home, and move them to another machine when that one fails. Every machine
+# that runs farm-keeper.timer (linger enabled) runs "farm-keeper tick" about
+# every 15 s; only those matching KEEPER_NODE_GLOB may hold the lease.
+# Site settings come from ~/.config/update-agents/env (see env.example).
+#
+# The nodes coordinate through a lease file in the NFS-shared home holding
+# "<host> <epoch> <internal-ip>". The holder renews it each tick while its
+# tailscaled is healthy. A standby takes over when the lease is
+#   - more than FAST_STALE s old and the holder's machine doesn't answer on its
+#     internal address (the node is down), or
+#   - more than STALE s old although the holder answers (its keeper or NFS is
+#     stuck), or
+#   - "released": a holder whose tailscaled stays unhealthy for UNHEALTHY_MAX s
+#     stops its services and hands the lease over.
+# Before starting anything, the new holder stops the old holder's services over
+# ssh on the internal network (KEEPER_PEERS, key auth). That can't work
+# when the old holder's network or NFS is down, so farm-keeper-watchdog.timer
+# also runs an NFS-free check on every node: services that haven't renewed the
+# lease for WATCHDOG s (< STALE) are stopped locally. Together these keep the
+# same Tailscale identity from running on two nodes. A node that finds another
+# node holding a live lease stops its own services, so a node that comes back
+# after an outage stays out of the way.
+#
+#   farm-keeper tick     one round (what the timer runs)
+#   farm-keeper status   show the lease, this node's services and recent events
+#   farm-keeper claim    move the services to this node now; stops them on the
+#                        old holder first (its Rex sessions are lost)
+#   farm-keeper stop     stop the services on this node (fence runs it remotely)
+
+set -uo pipefail
+
+FAST_STALE=45     # lease age (s) after which a standby checks whether the holder is up
+STALE=300         # lease age (s) after which a standby takes over even if the holder is up
+                  # (keep above the 240 s in farm-keeper-watchdog.service)
+UNHEALTHY_MAX=120 # seconds of unhealthy tailscaled before the holder releases the lease
+CONFIRM=5         # seconds a new claimant waits before re-reading the lease
+DIR=$HOME/.local/state/farm-keeper
+LEASE=$DIR/lease
+LOG=$DIR/log
+RUNDIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+TS_SOCK=$RUNDIR/tailscale/tailscaled.sock
+RENEWED=$RUNDIR/farm-keeper.renewed     # node-local; its mtime is read by the watchdog
+UNHEALTHY=$RUNDIR/farm-keeper.unhealthy # node-local; epoch tailscaled went unhealthy
+CORE=(tailscaled.service rex.service)
+ALL=(rex-autoclose.service rex.service tailscaled.service)
+# The user manager's cgroups. Read directly, they show what runs here even when
+# systemctl --user can't reach the manager (see stop_all).
+UID_=$(id -u)
+UNIT_CG=/sys/fs/cgroup/user.slice/user-$UID_.slice/user@$UID_.service/app.slice
+MGR_CG=/sys/fs/cgroup/user.slice/user-$UID_.slice/user@$UID_.service/init.scope
+# Rex keeps its state below a directory claimed by one machine (machine-owner);
+# on any other machine it starts a blank one under machines/, which isn't signed
+# in to the tailnet. Only the lease holder runs Rex, so it takes the claim over.
+REX_OWNER=$HOME/.local/state/rex/machine-owner
+HEAL_EVERY=300    # seconds between the holder's checks of the other nodes' timers
+
+# Site settings (see env.example):
+#   KEEPER_PEERS      every lease node's internal address, space-separated; the
+#                     holder checks the others' timers and fences over these
+#   KEEPER_NODE_GLOB  hostnames (hostname -s) allowed to hold the lease
+#   KEEPER_SSH_KEY    key for ssh between the nodes; relative paths are under $HOME
+# Only tick, claim and status need them: stop (what fence runs on the old
+# holder) works without the file, so a broken config can't block fencing.
+ENV_FILE=${UPDATE_AGENTS_ENV:-${XDG_CONFIG_HOME:-$HOME/.config}/update-agents/env}
+# shellcheck source=/dev/null
+[[ -r $ENV_FILE ]] && . "$ENV_FILE"
+read -ra PEERS <<<"${KEEPER_PEERS:-}"
+KEY=${KEEPER_SSH_KEY:-}
+[[ -z $KEY || $KEY == /* ]] || KEY=$HOME/$KEY
+need_config() {
+  local v
+  for v in KEEPER_PEERS KEEPER_NODE_GLOB KEEPER_SSH_KEY; do
+    [[ -n ${!v:-} ]] || { echo "farm-keeper: $v is not set in $ENV_FILE (see env.example)" >&2; exit 1; }
+  done
+}
+
+me=$(hostname -s)
+# This node's internal address: whichever of its IPv4 addresses is in KEEPER_PEERS.
+my_ip=
+for a in $(ip -4 -o addr show 2>/dev/null | awk '{ sub(/\/.*/, "", $4); print $4 }'); do
+  for p in "${PEERS[@]}"; do [[ $a == "$p" ]] && { my_ip=$a; break 2; }; done
+done
+unset a p
+
+sc() { timeout 60 systemctl --user "$@"; }
+note() { echo "$me: $*"; }                                     # journal only
+log() { note "$*"; echo "$(date '+%F %T') $me: $*" >>"$LOG"; }  # journal + shared log
+
+# Does unit $1 have processes here? Asks the kernel, not systemd.
+unit_running() { grep -qs '^populated 1' "$UNIT_CG/$1/cgroup.events"; }
+any_running() {
+  local u
+  for u in "${ALL[@]}"; do unit_running "$u" && return 0; done
+  return 1
+}
+
+# Stop the services here, and make sure they stopped. If systemctl can't reach
+# the user manager (this has happened: its socket files were replaced, so every
+# call failed with "Connection refused" while the services kept running),
+# stop the manager itself: it stops its units on the way out, which killing them
+# would not do (Restart=always brings them back). The next ssh login, such as
+# the holder's heal_standbys, starts a fresh manager.
+stop_all() {
+  sc stop "${ALL[@]}" 2>/dev/null
+  any_running || return 0
+  local p
+  for p in $(cat "$MGR_CG/cgroup.procs" 2>/dev/null); do
+    if [[ $(cat "/proc/$p/comm" 2>/dev/null) == systemd ]]; then
+      log "systemctl could not stop the services; stopping the user manager (pid $p)"
+      kill -TERM "$p"
+      return 0
+    fi
+  done
+  log "systemctl could not stop the services, and no user manager was found"
+}
+
+# Sets holder, stamp and holder_ip. A missing lease gives holder="" stamp=0. A
+# lease that exists but can't be read or parsed (a transient NFS error, or
+# corruption) gives holder="?" and the file's mtime, so a broken lease still
+# goes stale. An old-format lease without an address gives holder_ip="".
+read_lease() {
+  holder="" stamp=0 holder_ip=""
+  [[ -e $LEASE ]] || return 0
+  local line h s i
+  for _ in 1 2 3; do
+    if { line=$(<"$LEASE"); } 2>/dev/null && read -r h s i <<<"$line" \
+        && [[ -n $h && $s =~ ^[0-9]+$ ]]; then
+      holder=$h stamp=$s holder_ip=$i
+      return 0
+    fi
+    sleep 1
+  done
+  holder="?"
+  stamp=$(stat -c %Y "$LEASE" 2>/dev/null) || stamp=$(date +%s)
+}
+
+# Atomic replace: readers see the old lease or the new one, never a partial one.
+# Also touches the node-local marker the watchdog checks.
+write_lease() {
+  local tmp=$LEASE.tmp.$me.$$
+  printf '%s %s %s\n' "$me" "$(date +%s)" "$my_ip" >"$tmp" && mv -f "$tmp" "$LEASE" \
+    && touch "$RENEWED"
+}
+
+# Hand the lease over: stop here, then mark the lease released (third field
+# names this node, so it doesn't immediately take the lease back itself).
+release() {
+  log "$1; releasing the lease"
+  rm -f "$RENEWED" "$UNHEALTHY"
+  read_lease
+  if [[ $holder == "$me" ]]; then
+    local tmp=$LEASE.tmp.$me.$$
+    printf 'released %s %s\n' "$(date +%s)" "$me" >"$tmp" && mv -f "$tmp" "$LEASE"
+  fi
+  # Last: stop_all may stop the user manager, and this script runs under it.
+  stop_all
+}
+
+# Is the machine at internal address $1 up? Its sshd accepts a TCP connection.
+host_up() {
+  # shellcheck disable=SC2016  # $1 expands inside the inner bash, on purpose
+  [[ -n $1 ]] && timeout 3 bash -c 'exec 3<>"/dev/tcp/$1/22"' _ "$1" 2>/dev/null
+}
+
+# Stop the services on the node at internal address $1 (named $2). Best effort:
+# a node that is down doesn't answer, and then there is nothing to stop.
+fence() {
+  local ip=$1 name=$2
+  [[ -n $ip && $ip != "$my_ip" ]] || return 0
+  if timeout 20 ssh -i "$KEY" -o BatchMode=yes -o ConnectTimeout=4 \
+      -o StrictHostKeyChecking=accept-new "$ip" \
+      '$HOME/.local/bin/farm-keeper stop' </dev/null >/dev/null 2>&1; then
+    log "stopped the services on $name ($ip)"
+  else
+    log "could not reach $name ($ip) to stop its services"
+  fi
+}
+
+ts_healthy() {
+  timeout 10 "$HOME/.local/bin/tailscale" --socket="$TS_SOCK" status --json 2>/dev/null \
+    | jq -e '.BackendState == "Running"' >/dev/null 2>&1
+}
+
+# --no-block: a start job that hangs must not hang the keeper too.
+start_services() {
+  unit_running rex.service || rm -f "$REX_OWNER"
+  sc start --no-block "${CORE[@]}"
+  # Separate call: rex-autoclose has Requisite=rex.service, so rex must be up first.
+  sc start --no-block rex-autoclose.service
+}
+
+stop_services() {
+  rm -f "$RENEWED" "$UNHEALTHY"
+  if any_running; then
+    log "stopping services here; lease is held by $1"
+    stop_all
+  fi
+}
+
+# On the holder, every HEAL_EVERY s: start the farm-keeper timers on any other
+# lease node where they aren't running. A node whose user manager comes up
+# before the NFS home is mounted never starts them (seen after a reboot), and a
+# manager stop_all stopped is only restarted by a login.
+heal_standbys() {
+  local mark=$DIR/standbys-checked now last ip out
+  now=$(date +%s)
+  last=$(stat -c %Y "$mark" 2>/dev/null) || last=0
+  (( now - last >= HEAL_EVERY )) || return 0
+  touch "$mark"
+  for ip in "${PEERS[@]}"; do
+    [[ $ip == "$my_ip" ]] && continue
+    # shellcheck disable=SC2016  # expands on the peer
+    out=$(timeout 20 ssh -i "$KEY" -o BatchMode=yes -o ConnectTimeout=4 \
+        -o StrictHostKeyChecking=accept-new "$ip" \
+        'for t in farm-keeper.timer farm-keeper-watchdog.timer rex-update.timer ts-update.timer; do
+           systemctl --user is-active --quiet $t && continue
+           systemctl --user start $t && echo "started $t" || echo "could not start $t"
+         done' </dev/null 2>/dev/null) || continue
+    if [[ -n $out ]]; then log "$ip: ${out//$'\n'/; }"; fi
+  done
+  return 0
+}
+
+# Renew, unless another node claimed the lease since this tick read it.
+renew() {
+  read_lease
+  case $holder in
+    "$me") write_lease || note "could not renew the lease" ;;
+    "?")   note "lease unreadable; renewing next round" ;;
+    *)     stop_services "$holder" ;;
+  esac
+}
+
+# Claim the lease, confirm the claim held, stop the old holder, then start here.
+# Args: the old holder's name and internal address (either may be empty).
+take_over() {
+  local old=$1 old_ip=$2
+  write_lease || { log "could not write the lease"; return 1; }
+  sleep "$CONFIRM"
+  read_lease
+  if [[ $holder != "$me" ]]; then
+    log "another node claimed the lease first: $holder"
+    stop_services "$holder"
+    return 0
+  fi
+  fence "$old_ip" "$old"
+  start_services
+  write_lease
+  log "services started here"
+}
+
+tick() {
+  mkdir -p "$DIR"
+  read_lease
+  local age=$(( $(date +%s) - stamp ))
+
+  if [[ $holder == "$me" ]]; then
+    start_services
+    if ts_healthy; then
+      rm -f "$UNHEALTHY"
+      renew
+      [[ $holder == "$me" ]] && heal_standbys
+    else
+      local now since=0
+      now=$(date +%s)
+      [[ -s $UNHEALTHY ]] && since=$(<"$UNHEALTHY")
+      [[ $since =~ ^[0-9]+$ && $since -gt 0 ]] || { since=$now; echo "$since" >"$UNHEALTHY"; }
+      if (( now - since > UNHEALTHY_MAX )); then
+        release "tailscaled has not been healthy for $(( now - since ))s"
+      else
+        # Keep renewing while it recovers (it may just be starting).
+        note "tailscaled not healthy for $(( now - since ))s"
+        renew
+      fi
+    fi
+  elif [[ $holder == released ]]; then
+    # holder_ip holds the node that released it; give the others first go.
+    if [[ $holder_ip == "$me" ]] && (( age <= FAST_STALE )); then
+      stop_services "nobody (this node released it ${age}s ago)"
+    else
+      log "lease released by $holder_ip ${age}s ago; taking over"
+      take_over "" ""
+    fi
+  elif [[ -z $holder ]]; then
+    log "no lease; taking over"
+    take_over "" ""
+  elif (( age > STALE )); then
+    log "taking over from $holder: lease ${age}s old"
+    take_over "$holder" "$holder_ip"
+  elif (( age > FAST_STALE )) && [[ $holder != "?" && -n $holder_ip ]] \
+      && ! host_up "$holder_ip"; then
+    log "taking over from $holder: lease ${age}s old and $holder_ip is down"
+    take_over "$holder" "$holder_ip"
+  elif [[ $holder == "?" ]]; then
+    # Unreadable but recently written, so its holder is probably alive and this
+    # node can't tell who it is. Change nothing this round.
+    note "lease unreadable (written ${age}s ago); leaving services as they are"
+  else
+    stop_services "$holder"
+  fi
+}
+
+claim() {
+  mkdir -p "$DIR"
+  read_lease
+  local old=$holder old_ip=$holder_ip
+  [[ $old == released ]] && old_ip=""   # its third field is a name, and nothing runs there
+  if [[ $old == "$me" ]]; then
+    echo "$me already holds the lease"
+    start_services
+    return 0
+  fi
+  log "claiming the lease from ${old:-nobody}"
+  write_lease || { log "could not write the lease"; return 1; }
+  sleep "$CONFIRM"
+  read_lease
+  # The old holder renews only after re-reading the lease, so this is rare.
+  [[ $holder == "$me" ]] || { note "lease was overwritten by $holder; claiming again"; write_lease; }
+  fence "$old_ip" "$old"
+  start_services
+  write_lease
+  log "services started here"
+}
+
+status() {
+  read_lease
+  local now; now=$(date +%s)
+  if [[ $holder == released ]]; then
+    echo "lease:     released by $holder_ip $(( now - stamp ))s ago"
+  elif [[ -n $holder ]]; then
+    echo "lease:     $holder${holder_ip:+ ($holder_ip)}, renewed $(( now - stamp ))s ago"
+  else
+    echo "lease:     none"
+  fi
+  echo "           a standby takes over after ${FAST_STALE}s if the holder is down, ${STALE}s if it is up but stuck"
+  echo "this node: $me${my_ip:+ ($my_ip)}"
+  local s st
+  for s in "${ALL[@]}" farm-keeper.timer; do
+    st=$(sc is-active "$s" 2>/dev/null)
+    if [[ -z $st ]]; then
+      st="unknown: systemctl can't reach the user manager"
+      unit_running "$s" && st="running, but systemctl can't reach the user manager"
+    fi
+    printf '  %-24s %s\n' "$s" "$st"
+  done
+  if ts_healthy; then echo "  tailscale here: Running"; else echo "  tailscale here: not running"; fi
+  echo "recent events:"
+  tail -n 8 "$LOG" 2>/dev/null | sed 's/^/  /'
+}
+
+# Only nodes matching KEEPER_NODE_GLOB may hold the lease. On a cluster, a
+# compute node can run this timer too (the scheduler may leave linger on after a
+# job, and the shared home gives it the same units), but its sshd may admit only
+# users with a job there, so access breaks while it holds the lease (one did,
+# for a week).
+# shellcheck disable=SC2053  # the glob is meant to match
+is_lease_node() { [[ $me == $KEEPER_NODE_GLOB ]]; }
+
+# On any other node: give the lease up if this node holds it, else stay stopped.
+off_lease_node() {
+  read_lease
+  if [[ $holder == "$me" ]]; then
+    release "$me is not a lease node"
+  else
+    stop_services "${holder:-nobody} ($me is not a lease node)"
+  fi
+}
+
+cmd=${1:-tick}
+case $cmd in
+  tick|claim)
+    need_config
+    # One run at a time per node: the timer never overlaps, but manual runs can.
+    exec 9>"$RUNDIR/farm-keeper.lock"
+    if [[ $cmd == tick ]]; then
+      flock -n 9 || { note "another farm-keeper run is in progress"; exit 0; }
+    else
+      flock -w 60 9 || { echo "farm-keeper is busy; try again" >&2; exit 1; }
+    fi
+    if ! is_lease_node; then
+      [[ $cmd == claim ]] && { echo "$me is not a lease node (KEEPER_NODE_GLOB); claim from one that is" >&2; exit 1; }
+      off_lease_node
+      exit 0
+    fi
+    "$cmd" ;;
+  status) need_config; status ;;
+  stop) stop_all ;;   # what fence runs on the old holder
+  *) echo "usage: farm-keeper [tick|status|claim|stop]" >&2; exit 2 ;;
+esac

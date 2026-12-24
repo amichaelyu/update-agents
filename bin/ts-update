@@ -1,0 +1,84 @@
+#!/bin/bash
+# ts-update: install the newest stable Tailscale static build into ~/.local/bin
+# (tailscale, tailscaled) and restart tailscaled.service. Tailscale's own
+# auto-update can't handle this rootless tarball install. ts-update.timer runs
+# it weekly; where farm-keeper runs, only its lease holder acts (the binaries
+# are in the shared home). Rolls back if tailscaled doesn't reach
+# Running on the new version. Restarting drops ssh sessions over the tailnet;
+# Rex (its own tsnet node) is unaffected.
+#
+#   ts-update           update if a newer stable release exists
+#   ts-update --check   only say what it would install
+set -euo pipefail
+
+TRACK=${TS_UPDATE_TRACK:-stable}
+BIN=$HOME/.local/bin
+STATE=$HOME/.local/state/ts-update
+LEASE=$HOME/.local/state/farm-keeper/lease
+SOCK=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/tailscale/tailscaled.sock
+mode=${1:-}
+me=$(hostname -s)
+mkdir -p "$STATE"
+log() { echo "$(date '+%F %T') $me: $*" | tee -a "$STATE/log"; }
+ts() { "$BIN/tailscale" --socket "$SOCK" "$@"; }
+
+if [[ -f $LEASE ]]; then
+  read -r holder _ < "$LEASE" || holder="?"
+  [[ $holder == "$me" ]] || { echo "not the farm-keeper lease holder; nothing to do here"; exit 0; }
+fi
+systemctl --user is-active --quiet tailscaled.service || { log "tailscaled.service isn't running; skipped"; exit 0; }
+exec 9>"${XDG_RUNTIME_DIR:-/tmp}/ts-update.lock"
+flock -n 9 || { echo "another ts-update is running"; exit 0; }
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+get() { curl -fsSL --retry 3 --max-time 300 -o "$1" "$2"; }
+
+case $(uname -m) in x86_64) arch=amd64 ;; aarch64) arch=arm64 ;; *) arch=$(uname -m) ;; esac
+base=https://pkgs.tailscale.com/$TRACK
+get "$tmp/index.json" "$base/?mode=json"
+read -r best file < <(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["TarballsVersion"], d["Tarballs"][sys.argv[2]])' "$tmp/index.json" "$arch")
+cur=$("$BIN/tailscale" version | head -1)
+if dpkg --compare-versions "$best" le "$cur"; then log "up to date ($cur, $TRACK)"; exit 0; fi
+if [[ $(cat "$STATE/failed" 2>/dev/null || true) == "$best" ]]; then
+  log "$best failed to start before; waiting for a newer release"; exit 0
+fi
+if [[ $mode == --check ]]; then echo "would install $best (installed: $cur)"; exit 0; fi
+
+get "$tmp/ts.tgz" "$base/$file"
+get "$tmp/ts.tgz.sha256" "$base/$file.sha256"
+echo "$(tr -d '[:space:]' < "$tmp/ts.tgz.sha256")  $tmp/ts.tgz" | sha256sum -c --quiet
+tar -xzf "$tmp/ts.tgz" -C "$tmp"
+src=$tmp/${file%.tgz}
+[[ $("$src/tailscale" version | head -1) == "$best" ]] || { log "the $best tarball doesn't run"; exit 1; }
+
+swap() {  # swap DIR: install DIR/tailscale{,d} into BIN
+  local f
+  for f in tailscale tailscaled; do
+    install -m 755 "$1/$f" "$BIN/$f.new" && mv -f "$BIN/$f.new" "$BIN/$f"
+  done
+}
+running() {
+  local _ d
+  for _ in $(seq 45); do
+    d=$(ts version --daemon 2>/dev/null | awk '/^Daemon:/{print $2}')   # long form, e.g. 1.104.2-tc3430f0d2-g...
+    if [[ $d == "$1" || $d == "$1"-* ]] &&
+       ts status --json 2>/dev/null | python3 -c 'import json,sys; sys.exit(json.load(sys.stdin)["BackendState"] != "Running")'; then
+      return 0
+    fi
+    sleep 2
+  done
+  return 1
+}
+mkdir -p "$STATE/prev"
+cp -p "$BIN/tailscale" "$BIN/tailscaled" "$STATE/prev/"
+swap "$src"
+systemctl --user restart tailscaled.service
+if running "$best"; then
+  log "updated $cur -> $best"
+else
+  swap "$STATE/prev"
+  systemctl --user restart tailscaled.service
+  echo "$best" > "$STATE/failed"
+  log "$best didn't reach Running; rolled back to $cur"
+  exit 1
+fi

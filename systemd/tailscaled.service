@@ -1,0 +1,12 @@
+[Unit]
+Description=Tailscale (userspace, no root); started and stopped by farm-keeper
+After=network-online.target
+
+[Service]
+ExecStart=%h/.local/bin/tailscaled --tun=userspace-networking --statedir=%h/.local/state/tailscale --socket=%t/tailscale/tailscaled.sock
+RuntimeDirectory=tailscale
+RuntimeDirectoryMode=0700
+Restart=always
+RestartSec=5
+
+# No [Install] section: farm-keeper decides which node runs this.

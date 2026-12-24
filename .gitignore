@@ -1,0 +1,2 @@
+# Site settings live in ~/.config/update-agents/env; never commit a filled-in copy.
+/env

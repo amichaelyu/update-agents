@@ -1,0 +1,15 @@
+[Unit]
+Description=Rex autoclose (close terminals 30s after a successful exit)
+After=rex.service
+# Runs only next to an already-running rex.service and never starts it, so a
+# restart here can't bring Rex up on a farm-keeper node that doesn't hold the
+# lease.
+Requisite=rex.service
+PartOf=rex.service
+
+[Service]
+ExecStart=%h/.local/bin/rex --autostart=false do %h/.config/rex/autoclose.lua --all
+Restart=always
+RestartSec=30
+# rex do exits 130 when systemd stops it; that is a clean stop, not a failure.
+SuccessExitStatus=130

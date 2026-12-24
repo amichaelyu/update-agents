@@ -1,0 +1,18 @@
+[Unit]
+Description=Stop Tailscale and Rex here if this node stopped renewing the farm-keeper lease
+
+[Service]
+Type=oneshot
+# Touches nothing in the NFS home (inline command, local paths, cwd /), so it
+# still runs when NFS or the network hangs and farm-keeper itself is stuck.
+# 240 s must stay below farm-keeper's STALE (300 s), so a stuck holder stops
+# before any standby takes over. Once the services are stopped, later runs
+# find them inactive and do nothing.
+# It checks the units' cgroups rather than asking systemctl, and if systemctl
+# can't reach the user manager it stops the manager (its parent), which stops
+# the units; see stop_all in farm-keeper.
+WorkingDirectory=/
+TimeoutStartSec=30
+SyslogLevel=notice
+LogLevelMax=notice
+ExecStart=/bin/sh -c 'f=%t/farm-keeper.renewed; [ -e "$$f" ] || exit 0; age=$$(( $$(date +%%s) - $$(stat -c %%Y "$$f") )); [ "$$age" -gt 240 ] || exit 0; cg=/sys/fs/cgroup/user.slice/user-%U.slice/user@%U.service/app.slice; grep -qs "^populated 1" "$$cg/tailscaled.service/cgroup.events" "$$cg/rex.service/cgroup.events" || exit 0; echo "no lease renewal for $${age}s; stopping services here"; timeout 20 systemctl --user stop --no-block rex-autoclose.service rex.service tailscaled.service || { echo "systemctl failed; stopping the user manager (pid $$PPID)"; kill -TERM "$$PPID"; }'

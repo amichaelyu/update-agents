@@ -1,0 +1,11 @@
+[Unit]
+Description=Run farm-keeper about every 15 seconds
+
+[Timer]
+OnStartupSec=20s
+OnUnitActiveSec=15s
+RandomizedDelaySec=5s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

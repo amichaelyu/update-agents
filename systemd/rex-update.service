@@ -1,0 +1,8 @@
+[Unit]
+Description=Update Rex in ~/.local/bin and restart its server once terminals are idle
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/rex-update
+TimeoutStartSec=7h
+Nice=10

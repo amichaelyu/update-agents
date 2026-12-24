@@ -1,0 +1,11 @@
+[Unit]
+Description=Keep Tailscale and Rex running on exactly one node that shares this home
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/farm-keeper tick
+TimeoutStartSec=90
+# Runs every ~15 s: log the script's own lines at notice and drop the info-level
+# "Starting/Finished" lines. Transitions also go to ~/.local/state/farm-keeper/log.
+SyslogLevel=notice
+LogLevelMax=notice
